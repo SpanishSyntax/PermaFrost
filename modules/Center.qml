@@ -234,7 +234,11 @@ Item {
                 if (root._user) {
                     GreeterState.saveSession(root._user.username, s.key || s.file || s.name);
                 }
-                Greetd.launch(s.exec.split(" ").filter(x => x.length > 0));
+                const cmd = (Array.isArray(s.argv) && s.argv.length > 0)
+                    ? s.argv
+                    : s.exec.split(" ").filter(x => x.length > 0);
+                const env = Array.isArray(s.env) ? s.env : [];
+                Greetd.launchWithEnv(cmd, env);
             }
         }
         function onError(error) {

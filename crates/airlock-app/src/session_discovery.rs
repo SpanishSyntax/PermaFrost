@@ -54,13 +54,16 @@ use serde_json::json;
 use std::fs;
 use std::pin::Pin;
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionEntry {
     pub name: String,
     pub exec: String,
+    pub argv: Vec<String>,
     pub session_type: String,
     pub file: String,
     pub key: String,
+    pub desktop_names: Vec<String>,
+    pub env: Vec<String>,
 }
 
 pub struct SessionDiscoveryRust {
@@ -81,6 +84,165 @@ impl Default for SessionDiscoveryRust {
     }
 }
 
+/// Parses a semicolon-separated FreeDesktop `DesktopNames=` list.
+fn parse_desktop_names(raw: &str) -> Vec<String> {
+    raw.split(';')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect()
+}
+
+/// Splits a FreeDesktop Desktop Entry `Exec=` value into an argv vector,
+/// honoring double-quoted arguments, backslash escapes inside quotes, and
+/// stripping `%`-prefixed field codes (`%%` unescapes to a literal `%`).
+fn parse_exec_line(exec: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    let mut chars = exec.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        if in_quotes {
+            match c {
+                '"' => in_quotes = false,
+                '\\' => {
+                    if let Some(&next) = chars.peek() {
+                        if matches!(next, '"' | '\\' | '$' | '`') {
+                            current.push(chars.next().unwrap());
+                        } else {
+                            current.push('\\');
+                        }
+                    } else {
+                        current.push('\\');
+                    }
+                }
+                _ => current.push(c),
+            }
+        } else {
+            match c {
+                '"' => in_quotes = true,
+                c if c.is_whitespace() => {
+                    if !current.is_empty() {
+                        args.push(std::mem::take(&mut current));
+                    }
+                }
+                '\\' => {
+                    if let Some(next) = chars.next() {
+                        current.push(next);
+                    }
+                }
+                _ => current.push(c),
+            }
+        }
+    }
+
+    if !current.is_empty() {
+        args.push(current);
+    }
+
+    // Strip FreeDesktop Exec field codes (%f, %F, %u, %U, %d, %D, %n, %N, %i, %c, %k, %v, %m)
+    // and unescape literal `%%` -> `%`.
+    args.into_iter()
+        .filter_map(|arg| {
+            if arg.len() == 2 && arg.starts_with('%') {
+                let code = arg.as_bytes()[1] as char;
+                if code == '%' {
+                    return Some("%".to_string());
+                }
+                if matches!(code, 'f' | 'F' | 'u' | 'U' | 'd' | 'D' | 'n' | 'N' | 'i' | 'c' | 'k' | 'v' | 'm') {
+                    return None;
+                }
+            }
+            Some(arg.replace("%%", "%"))
+        })
+        .collect()
+}
+
+/// Builds the standard FreeDesktop / `pam_systemd` session environment variables
+/// passed to `greetd`'s `start_session` IPC `env` array (`KEY=VALUE` entries).
+fn build_session_env(session_type: &str, session_stem: &str, desktop_names: &[String]) -> Vec<String> {
+    let mut env = Vec::new();
+
+    match session_type.to_ascii_lowercase().as_str() {
+        "wayland" => env.push("XDG_SESSION_TYPE=wayland".to_string()),
+        "x11" => env.push("XDG_SESSION_TYPE=x11".to_string()),
+        _ => {}
+    }
+
+    if !session_stem.is_empty() {
+        env.push(format!("XDG_SESSION_DESKTOP={session_stem}"));
+        env.push(format!("DESKTOP_SESSION={session_stem}"));
+    }
+
+    if !desktop_names.is_empty() {
+        env.push(format!("XDG_CURRENT_DESKTOP={}", desktop_names.join(":")));
+    }
+
+    env
+}
+
+fn parse_desktop_entry(text: &str, file_name: &str, stem: &str, session_type: &str) -> Option<SessionEntry> {
+    let mut name = String::new();
+    let mut exec = String::new();
+    let mut desktop_names = Vec::new();
+    let mut no_display = false;
+    let mut hidden = false;
+    let mut in_entry = false;
+
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_entry = line == "[Desktop Entry]";
+            continue;
+        }
+        if !in_entry {
+            continue;
+        }
+        if let Some(v) = line.strip_prefix("Name=") {
+            if name.is_empty() {
+                name = v.trim().to_string();
+            }
+        } else if let Some(v) = line.strip_prefix("Exec=") {
+            if exec.is_empty() {
+                exec = v.trim().to_string();
+            }
+        } else if let Some(v) = line.strip_prefix("DesktopNames=") {
+            if desktop_names.is_empty() {
+                desktop_names = parse_desktop_names(v);
+            }
+        } else if let Some(v) = line.strip_prefix("NoDisplay=") {
+            no_display = v.trim().eq_ignore_ascii_case("true");
+        } else if let Some(v) = line.strip_prefix("Hidden=") {
+            hidden = v.trim().eq_ignore_ascii_case("true");
+        }
+    }
+
+    if no_display || hidden {
+        return None;
+    }
+
+    if name.is_empty() {
+        name = stem.to_string();
+    }
+    if exec.is_empty() {
+        exec = name.to_lowercase();
+    }
+    let argv = parse_exec_line(&exec);
+    let env = build_session_env(session_type, stem, &desktop_names);
+
+    Some(SessionEntry {
+        name,
+        exec,
+        argv,
+        session_type: session_type.to_string(),
+        file: file_name.to_string(),
+        key: stem.to_lowercase(),
+        desktop_names,
+        env,
+    })
+}
+
 fn parse_directory(dir_path: &str, session_type: &str, out: &mut Vec<SessionEntry>) {
     let Ok(entries) = fs::read_dir(dir_path) else { return };
     for entry in entries.flatten() {
@@ -89,56 +251,18 @@ fn parse_directory(dir_path: &str, session_type: &str, out: &mut Vec<SessionEntr
             continue;
         }
         let Ok(text) = fs::read_to_string(&path) else { continue };
-        let mut name = String::new();
-        let mut exec = String::new();
-        let mut no_display = false;
-        let mut in_entry = false;
-        for line in text.lines() {
-            let line = line.trim();
-            if line.starts_with('[') {
-                in_entry = line == "[Desktop Entry]";
-                continue;
-            }
-            if !in_entry {
-                continue;
-            }
-            if let Some(v) = line.strip_prefix("Name=") {
-                if name.is_empty() {
-                    name = v.trim().to_string();
-                }
-            } else if let Some(v) = line.strip_prefix("Exec=") {
-                if exec.is_empty() {
-                    exec = v.trim().to_string();
-                }
-            } else if let Some(v) = line.strip_prefix("NoDisplay=") {
-                no_display = v.trim().eq_ignore_ascii_case("true");
-            }
-        }
-        if no_display {
-            continue;
-        }
-
         let file_name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
         let stem = path.file_stem().unwrap_or_default().to_string_lossy().to_string();
-        if name.is_empty() {
-            name = stem.clone();
-        }
-        if exec.is_empty() {
-            exec = name.to_lowercase();
-        }
-        let key = stem.to_lowercase();
 
-        if out.iter().any(|s| s.key == key) {
+        let Some(session) = parse_desktop_entry(&text, &file_name, &stem, session_type) else {
+            continue;
+        };
+
+        if out.iter().any(|s| s.key == session.key) {
             continue;
         }
 
-        out.push(SessionEntry {
-            name,
-            exec,
-            session_type: session_type.to_string(),
-            file: file_name,
-            key,
-        });
+        out.push(session);
     }
 }
 
@@ -149,9 +273,12 @@ fn sessions_to_json(sessions: &[SessionEntry]) -> QString {
             json!({
                 "name": s.name,
                 "exec": s.exec,
+                "argv": s.argv,
                 "type": s.session_type,
                 "file": s.file,
                 "key": s.key,
+                "desktopNames": s.desktop_names.join(":"),
+                "env": s.env,
             })
         })
         .collect();
@@ -301,12 +428,17 @@ impl ffi::SessionDiscovery {
         parse_directory("/usr/share/xsessions", "X11", &mut sessions);
 
         if sessions.is_empty() {
+            let desktop_names = vec!["Hyprland".to_string()];
+            let env = build_session_env("Wayland", "hyprland", &desktop_names);
             sessions.push(SessionEntry {
                 name: "Hyprland".to_string(),
                 exec: "Hyprland".to_string(),
+                argv: vec!["Hyprland".to_string()],
                 session_type: "Wayland".to_string(),
                 file: "hyprland.desktop".to_string(),
                 key: "hyprland".to_string(),
+                desktop_names,
+                env,
             });
         }
 
@@ -354,6 +486,90 @@ impl ffi::SessionDiscovery {
             self.as_mut().rust_mut().default_index = target;
             self.as_mut().default_index_changed();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_gnome_wayland_desktop_entry() {
+        let content = "\
+[Desktop Entry]
+Name=GNOME
+Exec=/nix/store/abc-gnome-session-51.0/bin/gnome-session
+TryExec=/nix/store/abc-gnome-session-51.0/bin/gnome-session
+Type=Application
+DesktopNames=GNOME
+";
+        let entry = parse_desktop_entry(content, "gnome.desktop", "gnome", "Wayland").unwrap();
+        assert_eq!(entry.name, "GNOME");
+        assert_eq!(entry.key, "gnome");
+        assert_eq!(entry.argv, vec!["/nix/store/abc-gnome-session-51.0/bin/gnome-session"]);
+        assert_eq!(entry.desktop_names, vec!["GNOME"]);
+        assert_eq!(
+            entry.env,
+            vec![
+                "XDG_SESSION_TYPE=wayland",
+                "XDG_SESSION_DESKTOP=gnome",
+                "DESKTOP_SESSION=gnome",
+                "XDG_CURRENT_DESKTOP=GNOME",
+            ]
+        );
+    }
+
+    #[test]
+    fn converts_semicolon_desktop_names_to_colon_list() {
+        let content = "\
+[Desktop Entry]
+Name=Mango
+DesktopNames=mango;wlroots;
+Exec=mango
+Type=Application
+";
+        let entry = parse_desktop_entry(content, "mango.desktop", "mango", "Wayland").unwrap();
+        assert_eq!(entry.desktop_names, vec!["mango", "wlroots"]);
+        assert!(entry.env.contains(&"XDG_CURRENT_DESKTOP=mango:wlroots".to_string()));
+    }
+
+    #[test]
+    fn omits_xdg_current_desktop_when_desktop_names_absent() {
+        let content = "\
+[Desktop Entry]
+Name=i3
+Exec=i3
+Type=Application
+";
+        let entry = parse_desktop_entry(content, "i3.desktop", "i3", "X11").unwrap();
+        assert_eq!(
+            entry.env,
+            vec![
+                "XDG_SESSION_TYPE=x11",
+                "XDG_SESSION_DESKTOP=i3",
+                "DESKTOP_SESSION=i3",
+            ]
+        );
+    }
+
+    #[test]
+    fn ignores_hidden_and_nodisplay_entries() {
+        let hidden = "[Desktop Entry]\nName=Old\nExec=old\nHidden=true\n";
+        let nodisplay = "[Desktop Entry]\nName=Internal\nExec=internal\nNoDisplay=true\n";
+        assert!(parse_desktop_entry(hidden, "old.desktop", "old", "Wayland").is_none());
+        assert!(parse_desktop_entry(nodisplay, "internal.desktop", "internal", "Wayland").is_none());
+    }
+
+    #[test]
+    fn parses_exec_with_quotes_escapes_and_field_codes() {
+        assert_eq!(
+            parse_exec_line("/usr/bin/uwsm start -e -D Hyprland hyprland.desktop"),
+            vec!["/usr/bin/uwsm", "start", "-e", "-D", "Hyprland", "hyprland.desktop"]
+        );
+        assert_eq!(
+            parse_exec_line("/bin/sh -c \"exec foo --arg \\\"bar\\\"\" %u %%"),
+            vec!["/bin/sh", "-c", "exec foo --arg \"bar\"", "%"]
+        );
     }
 }
 

@@ -46,6 +46,9 @@ pub mod ffi {
         fn respond(self: Pin<&mut Greetd>, response: QString);
         #[qinvokable]
         fn launch(self: Pin<&mut Greetd>, command: QStringList);
+        #[qinvokable]
+        #[cxx_name = "launchWithEnv"]
+        fn launch_with_env(self: Pin<&mut Greetd>, command: QStringList, env: QStringList);
     }
 
     impl cxx_qt::Constructor<()> for Greetd {}
@@ -276,16 +279,64 @@ impl ffi::Greetd {
         self.send(Request::Respond, payload);
     }
 
-    pub fn launch(mut self: Pin<&mut Self>, command: QStringList) {
-        let cmd: Vec<String> = (0..command.len())
-            .map(|i| command.get(i).map(|q| q.to_string()).unwrap_or_default())
-            .filter(|s| !s.is_empty())
-            .collect();
+    pub fn launch(self: Pin<&mut Self>, command: QStringList) {
+        let cmd = qstringlist_to_vec(&command);
+        self.start_session(cmd, Vec::new());
+    }
 
+    pub fn launch_with_env(self: Pin<&mut Self>, command: QStringList, env: QStringList) {
+        let cmd = qstringlist_to_vec(&command);
+        let env = qstringlist_to_vec(&env);
+        self.start_session(cmd, env);
+    }
+
+    fn start_session(mut self: Pin<&mut Self>, cmd: Vec<String>, env: Vec<String>) {
         self.as_mut().rust_mut().state = STATE_LAUNCHING;
         self.as_mut().state_changed();
 
-        let payload = serde_json::json!({ "type": "start_session", "cmd": cmd, "env": [] });
+        let payload = build_start_session_payload(cmd, env);
         self.as_mut().send(Request::StartSession, payload);
+    }
+}
+
+fn qstringlist_to_vec(list: &QStringList) -> Vec<String> {
+    (0..list.len())
+        .map(|i| list.get(i).map(|q| q.to_string()).unwrap_or_default())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn build_start_session_payload(cmd: Vec<String>, env: Vec<String>) -> serde_json::Value {
+    serde_json::json!({
+        "type": "start_session",
+        "cmd": cmd,
+        "env": env,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn start_session_payload_includes_env() {
+        let payload = build_start_session_payload(
+            vec!["gnome-session".to_string()],
+            vec![
+                "XDG_SESSION_TYPE=wayland".to_string(),
+                "XDG_SESSION_DESKTOP=gnome".to_string(),
+                "XDG_CURRENT_DESKTOP=GNOME".to_string(),
+            ],
+        );
+        assert_eq!(payload["type"], "start_session");
+        assert_eq!(payload["cmd"], serde_json::json!(["gnome-session"]));
+        assert_eq!(
+            payload["env"],
+            serde_json::json!([
+                "XDG_SESSION_TYPE=wayland",
+                "XDG_SESSION_DESKTOP=gnome",
+                "XDG_CURRENT_DESKTOP=GNOME"
+            ])
+        );
     }
 }
